@@ -1,0 +1,7 @@
+# cotracker_demo.py 用（任意）
+#
+# PyTorch（約 900 MB）。CoTracker3 のプログラムと学習済みモデル（約 100 MB）は、
+# cotracker_demo.py の初回実行時に torch.hub で自動的にダウンロードされます。
+# NVIDIA の GPU で CUDA を使いたい場合は、https://pytorch.org/get-started/locally/
+# の指示に従って CUDA 版の torch を入れてください（なくても CPU で動きます）。
+torch>=2.1

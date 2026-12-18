@@ -13,6 +13,7 @@
 | `flann.py` | SIFT などの局所特徴の対応付けから RANSAC で射影変換行列を推定し、カメラ画像中の平面物体（本の表紙など）を検出します |
 | `setup.sh` / `setup.bat` | セットアップ用（仮想環境の作成とモジュールのインストール） |
 | `mediapipe_demo.py` | MediaPipe による Face Mesh・顔の向き・表情・骨格・手の推定（mediapipe が必要・任意） |
+| `cotracker_demo.py` | CoTracker3 によるリアルタイムの点追跡と、追跡点を最初のコマの位置に戻す変形（PyTorch が必要・任意） |
 | `pose_estimation.py` | 人体の骨格推定の処理（`capture.py` の `K` キーから使われる。単体でも実行可） |
 | `check_env.py` | 環境チェック用（モジュールが入っているか、各アルゴリズムやカメラが使えるか） |
 | `download_models.py` | 骨格推定用の学習済みモデルのダウンロード（セットアップ時に自動実行） |
@@ -530,6 +531,60 @@ pip install -r requirements-mediapipe.txt
 python download_models.py
 ```
 
+### cotracker_demo.py — CoTracker3 によるリアルタイムの点追跡（任意）
+
+```
+python cotracker_demo.py                  # カメラ 0
+python cotracker_demo.py 1                # カメラ 1
+python cotracker_demo.py <動画ファイルの場所>   # 動画ファイル
+```
+
+Meta の [CoTracker3](https://cotracker3.github.io/) は、多数の点を**同時に**追跡するニューラルネットです。
+同じ物体の上の点は一緒に動く、という点どうしの関係も使うので、人や物の陰に隠れて見えなくなった点の位置も推定します。
+capture.py の `F`（Lucas-Kanade 法）や `f`（Farneback 法）のオプティカルフローが 2 コマの間の動きを求めるのに対し、
+こちらは 16 コマの範囲をまとめて見ながら点の**軌跡**を求めます。
+
+1. 追跡したい範囲をマウスで**ドラッグ**して四角で囲みます（右クリックで取り消し。囲まなければ画面全体）。
+2. `Enter`（または `スペース`）を押すと、範囲の縁から縁まで格子状に等間隔に点（約 10x10 点）を置き、追跡を始めます。
+   以後、カメラの映像を取り込み続けながら、点と軌跡を表示し続けます。
+   塗りつぶした点は見えている点、中抜きの○は隠れて見えない（CoTracker が見えないと判定した）点で、位置は推定です。
+3. `r` でリセットして 1. からやり直します。`t` で軌跡、`m` で格子（メッシュ）の表示を切り替え、`q` / `ESC` で終了します。
+
+右側の上は今のカメラ映像、下は**追跡点が最初のコマの位置に戻るように、範囲の画像を変形したもの**（モーフィング）です。
+格子のマス目ごとに、4 隅の追跡点の今の位置を双線形補間して範囲の全画素の行き先を求めています（メッシュワープ。`m` で格子が見えます）。
+格子を細かくするほど細かい動きまで戻せますが、追跡は遅くなります。
+顔や手のひらなどを囲んで追跡すると、物体が動いたり向きを変えたりしても下の画像はほとんど動かず、
+表情や明るさの変化だけが見えます。追跡がずれると、その部分の画像がゆがみます。
+
+映像を 8 コマずつまとめて（直前の 8 コマと合わせた 16 コマで）計算するので、表示は実際より少し遅れます。
+右上が今のカメラ映像で、画面左上に追跡の速さ（fps）と遅れ（秒）を表示します。
+計算が追いつかないときは、コマを間引いて追跡します。
+
+計算には GPU（NVIDIA の CUDA、Apple シリコンの Mac では MPS）があれば自動で使い、なければ CPU で計算します。
+Apple M4 の MPS（16:9 のカメラ、高さ 384 画素）では、8x8 点で約 8 fps、12x12 点で約 6.5 fps、16x16 点で約 5 fps でした。
+CPU では数 fps で、表示の遅れも数秒になります。
+CPU では自動で画像を小さく（高さ 256 画素）して計算します。
+Mac の MPS で計算できるのは新しい PyTorch（2.15 で確認）だけで、古い PyTorch では自動で CPU を使います（`pip install -U torch` で新しくできます）。
+
+```
+python cotracker_demo.py --grid 8             # 格子を 8x8 点に減らす（速くなる）
+python cotracker_demo.py --height 256         # 処理する画像を小さくする（速くなる）
+python cotracker_demo.py --device cpu         # CPU で計算（cuda / mps / cpu）
+```
+
+使うには PyTorch（約 900 MB）が必要です。仮想環境を有効にしてから次を実行してください。
+CoTracker3 のプログラムと学習済みモデル（約 100 MB）は、初回の実行時にインターネットから自動でダウンロードされ、
+ホームフォルダの `.cache/torch/hub/` に保存されます（2 回目からはダウンロードしません）。
+プログラムは GitHub の公式リポジトリ [facebookresearch/co-tracker](https://github.com/facebookresearch/co-tracker) から、
+学習済みモデルは Hugging Face の公式リポジトリ [facebook/cotracker3](https://huggingface.co/facebook/cotracker3) から取得します。
+公式リポジトリは更新されることがあるので、全員が同じ版を使えるよう、動作を確認した版
+（2025 年 1 月 21 日のコミット `82e02e8`）に固定しています（`cotracker_demo.py` の `COTRACKER_REPO`）。
+授業中に全員が同時にダウンロードすると時間がかかるので、事前に一度実行しておいてください。
+
+```
+pip install -r requirements-cotracker.txt
+```
+
 ## うまく動かないとき
 
 - **カメラ画像が取れない / 真っ黒**
@@ -566,6 +621,7 @@ python download_models.py
 | `models/face_detection_yunet_2023mar.onnx` | [OpenCV Zoo / YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) | MIT License（`models/LICENSE_YuNet`） |
 | `models/person_detection_mediapipe_2023mar.onnx`<br>`models/pose_estimation_mediapipe_2023mar.onnx`<br>（`download_models.py` でダウンロード） | [OpenCV Zoo / MediaPipe Pose](https://github.com/opencv/opencv_zoo/tree/main/models/pose_estimation_mediapipe) | Apache License 2.0（`models/LICENSE_MediaPipe_Pose`） |
 | `models/face_landmarker.task`<br>`models/pose_landmarker_full.task`<br>`models/hand_landmarker.task`<br>（`download_models.py` でダウンロード） | [MediaPipe](https://ai.google.dev/edge/mediapipe/solutions/guide) | 各モデルのモデルカードを参照 |
+| CoTracker3（同梱せず、`cotracker_demo.py` の初回実行時に `torch.hub` がダウンロード） | [facebookresearch/co-tracker](https://github.com/facebookresearch/co-tracker) | CC BY-NC 4.0（非営利の利用に限る） |
 
 Haar-like カスケードのファイルは OpenCV 4.x の pip 版には同梱されていましたが、OpenCV 5 の pip 版には含まれなくなったため、このリポジトリに同梱しています。
 `pose_estimation.py` の骨格推定の前処理・後処理は OpenCV Zoo の `mp_persondet.py` / `mp_pose.py`（Apache License 2.0）を参考に書き直したもので、
