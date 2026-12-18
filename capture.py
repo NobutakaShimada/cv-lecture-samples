@@ -29,6 +29,8 @@ import random
 import cv2
 import numpy as np
 
+from video_input import read_frame
+
 
 # ----------------------------------------------------------------------
 # 設定
@@ -1149,9 +1151,13 @@ PERSON_TILES = 4   # 人物の窓の図の数（窓の画像・HOG・SVM の重�
 
 
 def person_panel(H, W):
-    """人物の窓の図を並べる場所: (セルの大きさ, 図の幅, 図の高さ, 左端 x, 上端 y, 図の間隔)"""
-    size = max(int(H * 0.5) // 16, 4)                      # 窓は 8 x 16 セル
-    tw, th, gap = 8 * size, 16 * size, 6
+    """図の配置を求める。4 枚を最小サイズでも並べられない場合は None。"""
+    gap = 6
+    available = W - (PERSON_TILES - 1) * gap - 8
+    size = min(H // 32, available // (PERSON_TILES * 8))  # 窓は 8 x 16 セル
+    if size < 4:
+        return None
+    tw, th = 8 * size, 16 * size
     return size, tw, th, W - PERSON_TILES * tw - (PERSON_TILES - 1) * gap - 8, H - th - 8, gap
 
 
@@ -1161,6 +1167,11 @@ def draw_person_hog(result, small, rect, st):
     SVM w > 0: 学習済みの SVM の重み（正の部分。検出器が探している形で、入力によらず一定）、
     HOG x w: 特徴と重みの積（寄与）。緑はプラス（人物らしさを上げた）、赤はマイナス（下げた）。
     寄与をすべて足してバイアス b を加えたものが、人物らしさの値（score = HOG . w + b）になる"""
+    H, W = result.shape[:2]
+    panel = person_panel(H, W)
+    if panel is None:
+        return  # 説明図だけ省略し、人物の検出枠は残す
+    size, tw, th, x0, y0, gap = panel
     x, y, w, h = rect
     win = st.hog.winSize                                   # (64, 128)
     crop = cv2.resize(small[max(y, 0):y + h, max(x, 0):x + w], win, interpolation=cv2.INTER_AREA)
@@ -1171,8 +1182,6 @@ def draw_person_hog(result, small, rect, st):
     bias = float(svm[-1])
     score = float(contrib.sum() + bias)
     ncx, ncy = win[0] // HOG_CELL, win[1] // HOG_CELL
-    H, W = result.shape[:2]
-    size, tw, th, x0, y0, gap = person_panel(H, W)
     c = hog_cells(contrib, ncx, ncy, total=True)           # セルごと・向きごとの寄与の合計
     cscale = np.percentile(np.abs(c), 99.5)
     pos, neg = render_hog(c, size, cscale), render_hog(-c, size, cscale)
@@ -1181,7 +1190,7 @@ def draw_person_hog(result, small, rect, st):
              (render_hog(hog_cells(feat, ncx, ncy), size), "HOG"),
              (render_hog(hog_cells(svm[:-1], ncx, ncy), size), "SVM w > 0"),
              (contrib_img, "HOG x w")]
-    fscale = max(H / 900.0, 0.3)
+    fscale = max(min(H / 900.0, W / 1100.0), 0.3)
     for k, (tile, name) in enumerate(tiles):
         if tile.dtype != np.uint8:
             tile = cv2.cvtColor((tile * 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)
@@ -1205,7 +1214,12 @@ def proc_pedestrian(img, st):
     if not load_hog(st):
         return show_unavailable(img, "HOG + SVM not available")
     s = min(1.0, 640.0 / img.shape[1])                  # 速さのため幅 640 画素以下にして検出
-    small = cv2.resize(img, None, fx=s, fy=s) if s < 1.0 else img
+    win_w, win_h = st.hog.winSize
+    target = (min(img.shape[1], 640), round(img.shape[0] * s))
+    if target[0] < win_w or target[1] < win_h:
+        st.found = None
+        return show_unavailable(img, "HOG needs %dx%d" % (win_w, win_h))
+    small = cv2.resize(img, target) if s < 1.0 else img
     thr = param(st, "pedestrian")
     rects, weights = st.hog.detectMultiScale(small, hitThreshold=thr, winStride=(8, 8),
                                              padding=(8, 8), scale=1.05)
@@ -1893,6 +1907,7 @@ def main():
     coverage = recorder.coverage() if recorder else {}
     t_tried = time.perf_counter()
 
+    first_frame = img if is_file else None  # サイズ確認で読み取った動画の先頭も表示する
     frozen_img = None        # 一時停止したときに使い続ける画像
     step = False             # 一時停止中にスペースが押された（次のフレームで 1 コマ進む）
     # 動画ファイルは、ファイルに書かれた fps の速さで再生する（カメラは待たずに最速で回す）
@@ -1918,13 +1933,12 @@ def main():
                     time.sleep(next_frame_t - now)
                     now = next_frame_t
                 next_frame_t = now + frame_interval     # 遅れたときは取り戻そうとせず、そこから数え直す
-            ret, img = cap.read()
-            if not ret:
-                if is_file:      # 動画ファイルは先頭に戻して繰り返す
-                    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                    continue
-                print("image not captured. stop.")
-                break
+            if first_frame is not None:
+                img, first_frame = first_frame, None
+            else:
+                ret, img = read_frame(cap, is_file)
+                if not ret:
+                    break
             st.prev_full_img, st.full_img = st.full_img, img    # 縮小前の画像（f の arrows 表示用）
             # 処理速度のため縮小
             img = cv2.resize(img, proc_size)
@@ -1941,11 +1955,11 @@ def main():
         elif key == "DOWN" or key == '-':
             st.decrease_param()
         elif key in ("LEFT", ',', "RIGHT", '.'):     # 今の処理のパラメータを変える
-            step = 1 if key in ("RIGHT", '.') else -1
+            delta = 1 if key in ("RIGHT", '.') else -1
             if st.proc == "binary":
-                shift_threshold(st, step * BIN_STEP)
+                shift_threshold(st, delta * BIN_STEP)
             elif st.proc in PARAMS:
-                shift_param(st, st.proc, step)
+                shift_param(st, st.proc, delta)
         elif key == chr(27):          # ESC: ぼかしと今の処理のパラメータを元に戻す
             st.reset_param()
             st.bin_manual = None

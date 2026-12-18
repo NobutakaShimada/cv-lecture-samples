@@ -29,6 +29,8 @@ os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 import cv2
 import numpy as np
 
+from video_input import read_frame
+
 try:
     import mediapipe as mp
     from mediapipe.tasks.python import BaseOptions, vision
@@ -223,7 +225,8 @@ HELP = """キー操作（画像ウィンドウを選択した状態で）:
 
 def main():
     arg = sys.argv[1] if len(sys.argv) > 1 else "0"
-    cap = cv2.VideoCapture(int(arg) if arg.isdigit() else arg)
+    is_file = not arg.isdigit()
+    cap = cv2.VideoCapture(arg if is_file else int(arg))
     if not cap.isOpened():
         print("カメラ（または動画）を開けませんでした: %s" % arg)
         sys.exit(1)
@@ -236,11 +239,8 @@ def main():
     t_prev, ts_prev = time.perf_counter(), -1
 
     while True:
-        ret, img = cap.read()
+        ret, img = read_frame(cap, is_file)
         if not ret:
-            if not arg.isdigit():                    # 動画は先頭に戻して繰り返す
-                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                continue
             break
         if mirror:
             img = cv2.flip(img, 1)

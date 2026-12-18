@@ -32,12 +32,14 @@ capture.py と flann.py は、実行するたびに「どの機能を、どれ�
 """
 
 import base64
+from contextlib import contextmanager
 import datetime
 import hashlib
 import hmac
 import json
 import os
 import platform
+import tempfile
 import time
 import uuid
 import zlib
@@ -238,16 +240,35 @@ def record_path(student_id):
     return os.path.join(RECEIPT_DIR, "record_%s.txt" % student_id)
 
 
+@contextmanager
+def _record_lock(student_id):
+    """同じ記録の読み直し、統合、置換をプロセス間で直列化する。"""
+    os.makedirs(RECEIPT_DIR, exist_ok=True)
+    # 本体は置換されるので固定の別ファイルをロックする。待機中の他プロセスの
+    # 参照先が変わらないよう、このファイルは削除しない。閉じるとロックは外れる。
+    with open(record_path(student_id) + ".lock", "a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def load_record(student_id):
     """保存してある記録を読む。(データ or None, 状態) 状態: "none" / "ok" / "broken" """
     path = record_path(student_id)
-    if not os.path.exists(path):
-        return None, "none"
     try:
         with open(path, encoding="utf-8") as f:
             data, ok, _ = decode_receipt(f.read())
         if ok and data and data.get("student_id") == student_id and isinstance(data.get("sessions"), list):
             return data, "ok"
+    except FileNotFoundError:
+        return None, "none"
+    except OSError:
+        raise  # 読み取り失敗時に古い履歴で上書きしない
     except Exception:
         pass
     return None, "broken"
@@ -346,10 +367,11 @@ class Recorder:
         self.items = {}                         # 項目名 → [フレーム数, 秒数]
         self.keys = {}                          # "キー@処理名" → 押した回数
         self.saves = 0
-        prev, self.load_state = load_record(student_id)
-        if self.load_state == "broken":         # 壊れた記録は残しておき、新しく始める
-            os.replace(record_path(student_id),
-                       record_path(student_id) + ".broken-%s" % datetime.datetime.now().strftime("%Y%m%d-%H%M%S"))
+        with _record_lock(student_id):
+            prev, self.load_state = load_record(student_id)
+            if self.load_state == "broken":     # 壊れた記録は残しておき、新しく始める
+                os.replace(record_path(student_id),
+                           record_path(student_id) + ".broken-%s" % datetime.datetime.now().strftime("%Y%m%d-%H%M%S"))
         self.prev_sessions = prev["sessions"] if prev else []
         self.broken_count = (prev or {}).get("broken_count", 0) + (1 if self.load_state == "broken" else 0)
         self.prev_items = merge_items(self.prev_sessions, script)
@@ -502,24 +524,34 @@ class Recorder:
         self.last_save = time.time()
         if self.frames == 0:
             return None, None
+        with _record_lock(self.student_id):
+            return self._save_locked()
+
+    def _save_locked(self):
         prev, state = load_record(self.student_id)
+        if state == "broken":
+            raise OSError("保存先の記録を正しく読み取れないため上書きしません: " + record_path(self.student_id))
         sessions = [s for s in (prev["sessions"] if prev else self.prev_sessions) if s.get("id") != self.session_id]
         sessions.append(self.session())
         catalogs = dict((prev or {}).get("catalogs", {}))
         catalogs[self.script] = self.catalog
         data = {"format": FORMAT_VERSION, "student_id": self.student_id, "updated": now_iso(),
                 "tried_seconds": TRIED_SECONDS, "unit_need": UNIT_NEED, "catalogs": catalogs, "sessions": sessions,
-                "broken_count": self.broken_count}
+                "broken_count": max(self.broken_count, (prev or {}).get("broken_count", 0))}
         blob, code = encode_body(data)
-        self.saves += 1
 
         lines = header_lines(data, code) + ["-----BEGIN RECORD-----"]
         lines += [blob[i:i + 76] for i in range(0, len(blob), 76)]
         lines += ["-----END RECORD-----", ""]
-        os.makedirs(RECEIPT_DIR, exist_ok=True)
         path = record_path(self.student_id)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines))
-        os.replace(tmp, path)                   # 書き込みの途中で止まっても前の記録が壊れないように
+        tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=RECEIPT_DIR,
+                                          suffix=".tmp", delete=False)
+        try:
+            with tmp:
+                tmp.write("\n".join(lines))
+            os.replace(tmp.name, path)
+        finally:
+            if os.path.exists(tmp.name):
+                os.remove(tmp.name)
+        self.saves += 1
         return path, code
