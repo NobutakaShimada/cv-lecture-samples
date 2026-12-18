@@ -1828,7 +1828,12 @@ def receipt_module():
 
 
 def save_receipt(recorder, quiet=False):
-    path, code = recorder.save()
+    try:
+        path, code = recorder.save()
+    except OSError as e:
+        print("演習記録を保存できませんでした: %s" % e)
+        print("記録ファイル（receipts フォルダ）を開いているアプリがあれば閉じてから、もう一度実行してください。")
+        return
     if path is None or quiet:
         return
     R = receipt_module()

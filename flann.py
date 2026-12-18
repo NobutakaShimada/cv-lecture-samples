@@ -424,7 +424,12 @@ def main():
 
 
 def save_receipt(recorder):
-    path, code = recorder.save()
+    try:
+        path, code = recorder.save()
+    except OSError as e:
+        print("演習記録を保存できませんでした: %s" % e)
+        print("記録ファイル（receipts フォルダ）を開いているアプリがあれば閉じてから、もう一度実行してください。")
+        return
     if path is None:
         return
     print("-" * 60)

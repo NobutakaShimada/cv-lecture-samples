@@ -269,6 +269,18 @@ class ReceiptTests(unittest.TestCase):
             self.assertCountEqual([s["script"] for s in data["sessions"]], ["capture", "flann"])
             self.assertEqual(set(data["catalogs"]), {"capture", "flann"})
 
+    def test_autosave_failure_does_not_stop_program(self):
+        with tempfile.TemporaryDirectory() as folder, isolated_records(folder):
+            rec = receipt.Recorder("capture", "TEST", [])
+            frame = np.zeros((8, 8, 3), np.uint8)
+            rec.record("color", frame)
+            Path(receipt.record_path("TEST")).write_bytes(b"unreadable")
+            rec.last_save = 0                                   # 次の record() で自動保存させる
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                rec.record("color", frame)                      # 例外を出さずに続ける
+            self.assertIn("保存できませんでした", out.getvalue())
+            self.assertEqual(Path(receipt.record_path("TEST")).read_bytes(), b"unreadable")
+
     def test_failed_replace_preserves_previous_and_allows_retry(self):
         with tempfile.TemporaryDirectory() as folder, isolated_records(folder):
             rec = receipt.Recorder("capture", "TEST", [])

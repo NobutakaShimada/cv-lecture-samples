@@ -16,6 +16,8 @@
 | `pose_estimation.py` | 人体の骨格推定の処理（`capture.py` の `K` キーから使われる。単体でも実行可） |
 | `check_env.py` | 環境チェック用（モジュールが入っているか、各アルゴリズムやカメラが使えるか） |
 | `download_models.py` | 骨格推定用の学習済みモデルのダウンロード（セットアップ時に自動実行） |
+| `receipt.py` / `video_input.py` | 演習記録の保存 / 動画ファイルの読み込み（`capture.py` などから使われる） |
+| `tests/` | 回帰テスト（`python -m unittest discover -s tests -v` で実行） |
 | `models/` | 学習済みモデル（顔検出の Haar-like カスケード・YuNet、骨格推定の MediaPipe Pose） |
 
 ## 必要なもの

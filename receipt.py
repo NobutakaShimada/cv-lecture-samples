@@ -397,7 +397,7 @@ class Recorder:
         if paused:
             self.help_seconds += dt
             if t - self.last_save >= AUTOSAVE_SECONDS:
-                self.save()
+                self.autosave()
             return
         self.frames += 1
         self.seconds += dt
@@ -449,7 +449,7 @@ class Recorder:
                 held = m.setdefault("manual", {})
                 held[str(manual)] = held.get(str(manual), 0) + 1
         if t - self.last_save >= AUTOSAVE_SECONDS:
-            self.save()
+            self.autosave()
 
     # --- 網羅の状況（これまでの実行も含む） ---
     def total_items(self):
@@ -517,6 +517,14 @@ class Recorder:
             "items": {k: [v[0], round(v[1], 2)] for k, v in self.items.items()},
             "keys": self.keys,
         }
+
+    def autosave(self):
+        """作業中の自動保存。保存できなくてもプログラムは止めず、警告を出して次の機会に保存し直す
+        （Windows で OneDrive やウイルス対策ソフトが一時的にファイルを開いている場合など）"""
+        try:
+            self.save()
+        except OSError as e:
+            print("演習記録を保存できませんでした。%d 秒後にもう一度保存します: %s" % (AUTOSAVE_SECONDS, e))
 
     def save(self):
         """記録ファイルを保存し、(ファイルのパス, 確認コード) を返す。
