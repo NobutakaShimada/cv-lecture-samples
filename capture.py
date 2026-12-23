@@ -1377,6 +1377,7 @@ def print_help():
     print("  SPACE : 一時停止。止めている間は SPACE で 1 コマ進む（Enter で再開。止めている間も表示は切り替えられる）")
     print("  n     : NDI 送信の ON/OFF（ndi-python が必要・任意）")
     print("  R     : 演習記録をすぐ保存（自動でも保存）")
+    print("  C     : 表示している画面を画像で保存（snapshots フォルダ。学籍番号・日時・確認コード入り）")
     print("  ?     : ヘルプ表示の ON/OFF（ウィンドウ）")
     print("  q     : 終了")
     print("-" * 60)
@@ -1827,6 +1828,17 @@ def receipt_module():
     return receipt
 
 
+def save_snapshot(view, script, recorder, proc):
+    """C キー: 表示している画面を snapshots/ に保存し、画面に出す短いメッセージを返す"""
+    try:
+        path = receipt_module().save_snapshot(view, script, recorder, proc)
+    except OSError as e:
+        print("画面を保存できませんでした: %s" % e)
+        return "save failed"
+    print("画面を保存しました: %s" % path)
+    return "saved: snapshots/" + os.path.basename(path)
+
+
 def save_receipt(recorder, quiet=False):
     try:
         path, code = recorder.save()
@@ -1914,6 +1926,7 @@ def main():
 
     first_frame = img if is_file else None  # サイズ確認で読み取った動画の先頭も表示する
     frozen_img = None        # 一時停止したときに使い続ける画像
+    last_view, snap_msg, snap_until = None, "", 0.0   # C キーで保存する画面と、保存したことの表示
     step = False             # 一時停止中にスペースが押された（次のフレームで 1 コマ進む）
     # 動画ファイルは、ファイルに書かれた fps の速さで再生する（カメラは待たずに最速で回す）
     file_fps = cap.get(cv2.CAP_PROP_FPS) if is_file else 0.0
@@ -2015,6 +2028,8 @@ def main():
             print("resume")
         elif key == 'R' and recorder is not None:
             save_receipt(recorder)
+        elif key == 'C' and last_view is not None:   # 表示している画面を画像で保存
+            snap_msg, snap_until = save_snapshot(last_view, "capture", recorder, st.proc), t_now + 2.0
         elif key == 'n':
             if ndi_send is None:
                 ndi_send, ndi_frame = NDI_setup()
@@ -2057,6 +2072,9 @@ def main():
                        (px * 0.5, view.shape[0] - px * 0.6), (0, 255, 0), px * 0.8)
             if recorder is not None:
                 draw_recording_status(view, recorder, drawer, coverage)
+        last_view = view.copy()                     # C キーで保存する画面（保存したことの表示は含めない）
+        if t_now < snap_until:
+            drawer.put(view, snap_msg, (px * 0.5, view.shape[0] - px * 1.8), (0, 255, 255), px * 0.8)
         cv2.imshow(WINDOW_NAME, view)
 
         # NDI へ送信（送る側の解像度が変わらないよう、入力画像の大きさに戻してから送る）

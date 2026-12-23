@@ -48,6 +48,7 @@ import cv2
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+SNAPSHOT_DIR = os.path.join(HERE, "snapshots")     # C キーで保存した画面の画像
 RECEIPT_DIR = os.path.join(HERE, "receipts")
 LOCAL_ID_FILE = os.path.join(HERE, ".install_id")
 FORMAT_VERSION = 6
@@ -366,6 +367,7 @@ class Recorder:
         self.modes = {}                         # 処理名 → 利用状況
         self.items = {}                         # 項目名 → [フレーム数, 秒数]
         self.keys = {}                          # "キー@処理名" → 押した回数
+        self.snapshots = []                     # C キーで保存した画面（番号・時刻・処理名・確認コード）
         self.saves = 0
         with _record_lock(student_id):
             prev, self.load_state = load_record(student_id)
@@ -516,6 +518,7 @@ class Recorder:
             "modes": modes,
             "items": {k: [v[0], round(v[1], 2)] for k, v in self.items.items()},
             "keys": self.keys,
+            "snapshots": self.snapshots,
         }
 
     def autosave(self):
@@ -563,3 +566,51 @@ class Recorder:
                 os.remove(tmp.name)
         self.saves += 1
         return path, code
+
+
+# ----------------------------------------------------------------------
+# 画面の保存（C キー）
+# ----------------------------------------------------------------------
+def save_snapshot(img, script, recorder=None, proc=""):
+    """表示している画面を snapshots/ に JPEG で保存し、保存したファイルのパスを返す。
+
+    画像の右下に学籍番号・日時・通し番号・確認コードを入れ、同じ内容を演習記録にも残す。
+    確認コードはこの実行（セッション）の ID などから作るので、演習記録と突き合わせれば、
+    本人の演習中に保存した画像かどうかを確かめられる。演習記録をとっていないときは日時だけ入れる。
+    """
+    now = datetime.datetime.now()
+    when = now.strftime("%Y-%m-%d %H:%M:%S")
+    if recorder is not None:
+        n = len(recorder.snapshots) + 1
+        digest = hashlib.sha256(np.ascontiguousarray(img).tobytes()).hexdigest()
+        code = hashlib.sha256(("%s|%s|%s|%d|%s" % (recorder.session_id, recorder.student_id, when, n, digest))
+                              .encode()).hexdigest()[:8].upper()
+        recorder.snapshots.append({"n": n, "time": when, "proc": proc, "code": code})
+        text = "%s  %s  #%d  %s" % (recorder.student_id, when, n, code)
+        base = "%s_%s_%s_%02d" % (script, recorder.student_id, now.strftime("%Y%m%d-%H%M%S"), n)
+    else:
+        text = "%s  (not recorded)" % when
+        base = "%s_%s" % (script, now.strftime("%Y%m%d-%H%M%S"))
+
+    out = img.copy()
+    if out.ndim == 2:
+        out = cv2.cvtColor(out, cv2.COLOR_GRAY2BGR)
+    H, W = out.shape[:2]
+    fs = max(0.4, min(W, H) / 1000.0)
+    (tw, th), bl = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, fs, 1)
+    pad = int(th * 0.5) + 2
+    x0, y0 = max(W - tw - 2 * pad, 0), max(H - th - bl - 2 * pad, 0)
+    out[y0:, x0:] = (out[y0:, x0:] * 0.3).astype(np.uint8)          # 文字の下を暗くする
+    cv2.putText(out, text, (x0 + pad, H - bl - pad), cv2.FONT_HERSHEY_SIMPLEX, fs, (255, 255, 255), 1, cv2.LINE_AA)
+
+    os.makedirs(SNAPSHOT_DIR, exist_ok=True)
+    path, k = os.path.join(SNAPSHOT_DIR, base + ".jpg"), 1
+    while os.path.exists(path):                                     # 同じ秒に保存したとき
+        k += 1
+        path = os.path.join(SNAPSHOT_DIR, "%s-%d.jpg" % (base, k))
+    ok, buf = cv2.imencode(".jpg", out, [cv2.IMWRITE_JPEG_QUALITY, 95])
+    if not ok:
+        raise OSError("画像を JPEG にできませんでした")
+    with open(path, "wb") as f:                                     # 日本語を含むフォルダでも保存できるように
+        f.write(buf.tobytes())
+    return path

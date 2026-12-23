@@ -22,6 +22,7 @@ RANSAC で射影変換行列（ホモグラフィ）を推定して、カメラ�
     o   : アウトライア（RANSAC で外れ値とされた対応）の表示 ON/OFF
     t   : カメラ画像からテンプレートを選び直す
     R   : 演習記録をすぐ保存（自動でも保存）
+    C   : 表示している画面を画像で保存（snapshots フォルダ。学籍番号・日時・確認コード入り）
     ESC / q : 終了
 
 対応点の線の色:
@@ -33,7 +34,9 @@ RANSAC で射影変換行列（ホモグラフィ）を推定して、カメラ�
 
 import argparse
 import atexit
+import os
 import sys
+import time
 import types
 
 import cv2
@@ -333,6 +336,7 @@ def main():
     print("o: アウトライアの表示 ON/OFF   t: テンプレートを選び直す   ESC/q: 終了")
     print("線の色  緑〜オレンジ: インライア（再投影誤差が小さいほど緑）  赤: アウトライア  黄: RANSAC 前の候補")
     show_outliers = True
+    snap_msg, snap_until = "", 0.0           # C キーで画面を保存したことの表示
 
     while True:
         ret, img2 = cap.read()
@@ -396,11 +400,16 @@ def main():
             if t_cov % 30 == 0:
                 coverage = recorder.coverage()
             fc, oc = coverage.get("flann", [0, 0]), coverage.get("set", [0, 0])
-            rec = "REC %s  features+methods %d/%d  display %d/%d  (R: save)" % (
+            rec = "REC %s  features+methods %d/%d  display %d/%d  (R: save  C: snapshot)" % (
                 recorder.student_id, fc[0], fc[1], oc[0], oc[1])
             (tw, _), _ = cv2.getTextSize(rec, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
             put_label(img3, rec, (img3.shape[1] - tw - 12, 30), (80, 80, 255), 0.6)
-        cv2.imshow("detect", img3)
+        if time.time() < snap_until:                # 保存したことを少しの間表示する（保存する画像には含めない）
+            shown = img3.copy()
+            put_label(shown, snap_msg, (10, shown.shape[0] - 70), (0, 255, 255), 0.6)
+        else:
+            shown = img3
+        cv2.imshow("detect", shown)
 
         key = cv2.waitKey(1) & 0xFF
         if recorder is not None and key != 255:
@@ -409,6 +418,8 @@ def main():
             break
         elif key == ord('R') and recorder is not None:
             save_receipt(recorder)
+        elif key == ord('C'):                       # 表示している画面を画像で保存
+            snap_msg, snap_until = save_snapshot(img3, recorder, mode), time.time() + 2.0
         elif key == ord('o'):
             show_outliers = not show_outliers
         elif key == ord('t'):
@@ -421,6 +432,18 @@ def main():
     cap.release()
     cv2.destroyAllWindows()
     cv2.waitKey(1)
+
+
+def save_snapshot(img, recorder, mode):
+    """C キー: 表示している画面を snapshots/ に保存し、画面に出す短いメッセージを返す"""
+    import receipt
+    try:
+        path = receipt.save_snapshot(img, "flann", recorder, mode)
+    except OSError as e:
+        print("画面を保存できませんでした: %s" % e)
+        return "save failed"
+    print("画面を保存しました: %s" % path)
+    return "saved: snapshots/" + os.path.basename(path)
 
 
 def save_receipt(recorder):

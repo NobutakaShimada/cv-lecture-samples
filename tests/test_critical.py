@@ -300,5 +300,34 @@ class ReceiptTests(unittest.TestCase):
             self.assertEqual([s["frames"] for s in data["sessions"]], [2])
 
 
+class SnapshotTests(unittest.TestCase):
+    def test_snapshot_is_stamped_and_recorded(self):
+        with tempfile.TemporaryDirectory() as folder, isolated_records(folder), \
+                patch.object(receipt, "SNAPSHOT_DIR", str(Path(folder) / "snapshots")):
+            rec = receipt.Recorder("capture", "TEST", [])
+            frame = np.full((240, 320, 3), 128, np.uint8)
+            rec.record("color", frame)
+            path = receipt.save_snapshot(frame, "capture", rec, "color")
+            self.assertTrue(Path(path).name.startswith("capture_TEST_"))
+            img = cv2.imread(path)
+            self.assertEqual(img.shape, frame.shape)
+            self.assertLess(int(img[-3:, -40:].mean()), 100)         # 右下に暗い帯と文字が入る
+            self.assertEqual(len(rec.snapshots), 1)
+            self.assertEqual(rec.snapshots[0]["proc"], "color")
+            self.assertRegex(rec.snapshots[0]["code"], "^[0-9A-F]{8}$")
+            rec.save()
+            data, status = receipt.load_record("TEST")
+            self.assertEqual(status, "ok")
+            self.assertEqual(data["sessions"][-1]["snapshots"], rec.snapshots)
+
+    def test_capture_key_saves_view_without_recording(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(receipt, "SNAPSHOT_DIR", folder):
+            PlaybackTests.play(PlaybackTests(), Video(5), [None, None, "C", None, "q"])
+            files = list(Path(folder).glob("capture_*.jpg"))
+            self.assertEqual(len(files), 1)
+            self.assertIsNotNone(cv2.imread(str(files[0])))
+
+
 if __name__ == "__main__":
     unittest.main()

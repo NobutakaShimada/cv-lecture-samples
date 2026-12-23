@@ -15,6 +15,7 @@ models/*.part
 # 演習記録（提出用。学籍番号と記録は各自のもの）
 .install_id
 receipts/
+snapshots/
 
 # 授業で配る動画（Moodle で配布。著作物なのでリポジトリには入れない。どこに置いても管理しない）
 *.mp4
