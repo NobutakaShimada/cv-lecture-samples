@@ -65,6 +65,10 @@ class State:
         self.flow_pair = None     # 密なオプティカルフローを求める (直前, 今) の画像（一時停止中は変えない）
         self.full_img = None      # 縮小する前の今の画像（f の arrows 表示で使う）
         self.prev_full_img = None # 縮小する前の直前の画像
+        self.nf_prev = None       # normal flow 用の直前の画像
+        self.nf_pair = None       # normal flow を求める (直前, 今) の画像（一時停止中は変えない）
+        self.nf_view = "class"    # normal flow の色の表示（NORMALFLOW_VIEWS。J で切り替える）
+        self.nf_probe = None      # クリックした点（処理画像の座標）。その窓の中の勾配を表示する
         self.paused = False       # スペースで一時停止中（スペースを押すたびに 1 コマ進む。Enter で再開）
         self.frozen = False       # このフレームは新しい画像を取り込んでいない（一時停止中で、コマ送りでもない）
 
@@ -439,6 +443,223 @@ def proc_denseflow(img, st):
     return result
 
 
+# 窓問題（aperture problem）と normal flow の表示（N キー）
+NORMALFLOW_FLAT = 4.0       # 窓の中の勾配の強さ（λ1）がこれより小さければ「平坦」（動きが分からない）
+NORMALFLOW_CORNER = 0.15    # λ2 / λ1 がこれより大きければ「コーナー」（動きが一意に決まる）
+NORMALFLOW_STEP = 12        # 矢印を描く間隔 [画素]
+NORMALFLOW_GAIN = 4         # 矢印の長さ = 動き [画素] × この倍率
+NORMALFLOW_MIN = 0.2        # これより小さい動き [画素] は矢印を描かない
+
+
+NORMALFLOW_VIEWS = ("class", "ratio", "min_eig")  # J で切り替える色の表示（判定 / 固有値の比 λ2/λ1 / 小さい方の固有値 λ2）
+NORMALFLOW_GRAD_MAX = 40.0  # クリックした窓の図で、枠の端に当たる勾配の大きさ（拡大率は固定。窓どうしで比べられる）
+NORMALFLOW_RATIO_MAX = 0.5  # λ2/λ1 の色の表示の上限（これ以上は同じ色）
+NORMALFLOW_L2_MAX = 400.0   # λ2 の色の表示の上限（対数の目盛りで 1 〜 この値）
+
+
+def normal_flow(prev, cur, win):
+    """Lucas-Kanade 法と同じく、各画素のまわりの win x win の窓の中で輝度の変化から動きを求める。
+    輝度一定の式 Ix*u + Iy*v + It = 0 を窓の中で最小二乗で解くと、構造テンソル J = Σ[Ix², IxIy; IxIy, Iy²]
+    の固有値 λ1 ≥ λ2 で場合が分かれる:
+      λ1 小               → 平坦: 動きは分からない
+      λ1 大, λ2 小（エッジ）→ 窓問題: エッジに垂直な成分（normal flow）しか分からない
+      λ1, λ2 ともに大（コーナー）→ 動き (u, v) が一意に決まる
+    返り値: (動き [H,W,2], 種類 [H,W]: 0=平坦 1=エッジ 2=コーナー,
+             その他の値の辞書: ix, iy（勾配）, l1, l2（固有値）, theta（λ1 の固有ベクトルの向き）)"""
+    prev = cv2.GaussianBlur(prev.astype(np.float32), (0, 0), 1.0)
+    cur = cv2.GaussianBlur(cur.astype(np.float32), (0, 0), 1.0)
+    mid = (prev + cur) * 0.5
+    ix = cv2.Sobel(mid, cv2.CV_32F, 1, 0, ksize=3, scale=1 / 8)   # 1 画素あたりの輝度の変化
+    iy = cv2.Sobel(mid, cv2.CV_32F, 0, 1, ksize=3, scale=1 / 8)
+    it = cur - prev
+    box = lambda a: cv2.boxFilter(a, -1, (win, win))               # 窓の中の平均
+    jxx, jxy, jyy = box(ix * ix), box(ix * iy), box(iy * iy)
+    bx, by = box(ix * it), box(iy * it)
+    # 固有値と、大きい方の固有値の固有ベクトル（勾配の向き = エッジに垂直な向き）
+    tr, det = jxx + jyy, jxx * jyy - jxy * jxy
+    disc = np.sqrt(np.maximum((jxx - jyy) ** 2 * 0.25 + jxy * jxy, 0))
+    l1, l2 = tr * 0.5 + disc, np.maximum(tr * 0.5 - disc, 0)
+    theta = 0.5 * np.arctan2(2 * jxy, jxx - jyy)
+    ex, ey = np.cos(theta), np.sin(theta)
+    kind = np.zeros(prev.shape, np.uint8)
+    kind[l1 >= NORMALFLOW_FLAT] = 1
+    kind[(kind == 1) & (l2 >= NORMALFLOW_CORNER * l1)] = 2
+    flow = np.zeros(prev.shape + (2,), np.float32)
+    # エッジ: 勾配の向きの成分だけ。 (u,v)·e1 = -(b·e1) / λ1
+    un = -(bx * ex + by * ey) / np.maximum(l1, 1e-6)
+    edge = kind == 1
+    flow[edge, 0], flow[edge, 1] = (un * ex)[edge], (un * ey)[edge]
+    # コーナー: J (u,v) = -b を解く
+    corner = kind == 2
+    d = np.maximum(det, 1e-6)
+    flow[corner, 0] = ((-jyy * bx + jxy * by) / d)[corner]
+    flow[corner, 1] = ((jxy * bx - jxx * by) / d)[corner]
+    return flow, kind, {"ix": ix, "iy": iy, "l1": l1, "l2": l2, "theta": theta}
+
+
+def normalflow_colorbar(img, x0, y0, w, h, cmap, ticks, label, scale):
+    """色の目盛り（左が 0、右が上限）。ticks: [(0〜1 の位置, 文字)]"""
+    bar = cv2.applyColorMap(np.tile(np.linspace(0, 255, w).astype(np.uint8), (h, 1)), cmap)
+    img[y0:y0 + h, x0:x0 + w] = bar
+    cv2.rectangle(img, (x0 - 1, y0 - 1), (x0 + w, y0 + h), (255, 255, 255), 1)
+    (_, th), _ = cv2.getTextSize("0", cv2.FONT_HERSHEY_SIMPLEX, scale, 1)
+    for pos, text in ticks:
+        x = x0 + int(pos * (w - 1))
+        cv2.line(img, (x, y0 - 3), (x, y0 + h + 2), (255, 255, 255), 1)
+        (tw, _), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, 1)
+        put_outlined(img, text, (min(max(x - tw // 2, 2), img.shape[1] - tw - 2), y0 + h + th + 6), scale, (255, 255, 255))
+    (tw, _), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, scale, 1)
+    put_outlined(img, label, (x0 + w - tw, y0 - 6), scale, (255, 255, 255))
+
+
+def normalflow_probe(img, info, kind, flow, pt, win, scale):
+    """クリックした点 pt の窓の中の勾配 (Ix, Iy) の散布図と、構造テンソルの楕円を右下に描く"""
+    H, W = img.shape[:2]
+    x, y = int(pt[0]), int(pt[1])
+    if not (0 <= x < W and 0 <= y < H):
+        return
+    hx, hy = min(x // 2, info["ix"].shape[1] - 1), min(y // 2, info["ix"].shape[0] - 1)   # 半分の解像度での位置
+    hw = max(win // 2, 3) | 1
+    r = hw // 2
+    ys, xs = slice(max(hy - r, 0), hy + r + 1), slice(max(hx - r, 0), hx + r + 1)
+    gx, gy = info["ix"][ys, xs].ravel(), info["iy"][ys, xs].ravel()
+    l1, l2, th = float(info["l1"][hy, hx]), float(info["l2"][hy, hx]), float(info["theta"][hy, hx])
+    k = int(kind[y, x])
+    col = [(200, 200, 200), (255, 80, 0), (0, 0, 255)][k]
+    # 画像の上に、その窓の四角
+    cv2.rectangle(img, (x - win // 2 - 1, y - win // 2 - 1), (x + win // 2 + 1, y + win // 2 + 1), (0, 0, 0), 3)
+    cv2.rectangle(img, (x - win // 2, y - win // 2), (x + win // 2, y + win // 2), (255, 255, 255), 1)
+    ratio = l2 / l1 if l1 > 1e-6 else 0.0
+    cond = "inf" if l2 < 1e-6 else "%.1f" % (l1 / l2)
+    verdict = ["flat: motion unknown", "edge: only normal flow", "corner: full motion"][k]
+    fx, fy = flow[y, x]
+    lines = ["eigenvalues of J:  l1 = %.1f   l2 = %.1f" % (l1, l2),
+             "l2/l1 = %.2f   cond = l1/l2 = %s" % (ratio, cond),
+             verdict, "flow = (%.2f, %.2f) px" % (fx, fy)]
+    # 右下の図: 横軸 Ix、縦軸 Iy（画像と同じく下向きが +）。幅は文字が収まるように広げる
+    size = int(min(H, W) * 0.36)
+    lh = int(cv2.getTextSize("Ag", cv2.FONT_HERSHEY_SIMPLEX, scale, 1)[0][1] * 1.7)
+    pw = max([size] + [cv2.getTextSize(t, cv2.FONT_HERSHEY_SIMPLEX, scale, 1)[0][0] + 12 for t in lines])
+    bx0, by0 = W - pw - 8, H - size - lh * 4 - int(H * 0.06)
+    roi = img[by0:by0 + size + lh * 4, bx0:bx0 + pw]
+    roi[:] = cv2.addWeighted(roi, 0.2, np.zeros_like(roi), 0.8, 0)
+    c = (bx0 + pw // 2, by0 + size // 2)
+    cv2.line(img, (c[0] - size // 2 + 4, c[1]), (c[0] + size // 2 - 4, c[1]), (90, 90, 90), 1)
+    cv2.line(img, (c[0], by0 + 4), (c[0], by0 + size - 4), (90, 90, 90), 1)
+    (lw, _), _ = cv2.getTextSize("dI/dx", cv2.FONT_HERSHEY_SIMPLEX, scale * 0.8, 1)
+    put_outlined(img, "dI/dx", (c[0] + size // 2 - lw - 2, c[1] - 4), scale * 0.8, (160, 160, 160))   # 横軸: x 方向の偏微分
+    put_outlined(img, "dI/dy", (c[0] + 4, by0 + size - 6), scale * 0.8, (160, 160, 160))             # 縦軸: y 方向（下向きが +）
+    # 拡大率は固定（勾配 NORMALFLOW_GRAD_MAX が枠の端）。平坦なら小さく、エッジなら細長く、コーナーなら大きく丸くなる
+    g = 0.45 * size / NORMALFLOW_GRAD_MAX                          # 勾配 → 図の画素
+    rf = int(2 * np.sqrt(NORMALFLOW_FLAT) * g)                     # 楕円の長い方の半径がこの円より小さければ「平坦」（λ1 < NORMALFLOW_FLAT）
+    cv2.circle(img, c, rf, (120, 120, 120), 1, cv2.LINE_AA)
+    put_outlined(img, "flat", (c[0] + rf + 2, c[1] + rf + 10), scale * 0.7, (140, 140, 140))
+    lim = size // 2 - 3
+    for u, v in zip(gx, gy):                                       # 窓の中の各画素の勾配。枠からはみ出す点は枠の端に描く
+        cv2.circle(img, (int(c[0] + np.clip(u * g, -lim, lim)), int(c[1] + np.clip(v * g, -lim, lim))),
+                   1, (230, 230, 230), -1)
+    # 構造テンソル J = Σ ∇I ∇Iᵀ（原点まわりの 2 次のモーメント）の楕円: 半径 2√λ1（勾配の向き）と 2√λ2（エッジの向き）。
+    # 中心は点群の平均の位置に置く（同じ向きのエッジだけなら平均の位置、逆向きのエッジが同じだけあれば原点のまわり）
+    m = (float(np.mean(gx)) * g, float(np.mean(gy)) * g) if len(gx) else (0.0, 0.0)
+    a, b = 2 * np.sqrt(l1) * g, 2 * np.sqrt(l2) * g             # 2σ 相当（点群の広がりがおおよそ収まる）
+    if a > lim:                                                    # 枠を超えるときは形を保ったまま縮める
+        a, b = lim, b * lim / a
+    center = (int(c[0] + np.clip(m[0], -lim, lim)), int(c[1] + np.clip(m[1], -lim, lim)))
+    cv2.ellipse(img, center, (max(int(a), 1), max(int(b), 1)), np.degrees(th), 0, 360, col, 2, cv2.LINE_AA)
+    ex, ey = np.cos(th) * a, np.sin(th) * a
+    cv2.line(img, (int(center[0] - ex), int(center[1] - ey)), (int(center[0] + ex), int(center[1] + ey)),
+             col, 1, cv2.LINE_AA)                                  # 長軸
+    for i, t in enumerate(lines):
+        put_outlined(img, t, (bx0 + 6, by0 + size + lh * (i + 1) - lh // 4), scale, col if i == 2 else (255, 255, 255))
+
+
+def proc_normalflow(img, st):
+    # 窓問題と normal flow: 窓の中がエッジだけ（青）なら、動きのうちエッジに垂直な成分（水色の矢印）しか
+    # 分からない。コーナー（赤）なら動きが決まる（オレンジの矢印）。←/→ で窓の大きさを変える
+    # J で色の表示を切り替える（判定 / λ2/λ1 / λ2）。クリック・ドラッグで、その場所の窓の中の勾配と楕円を右下に出す
+    # 動きが大きいと求められないので、半分の解像度で求める（それでも 1 フレームに数画素までの、ゆっくりした動き向け）
+    nxt = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    if not st.frozen or st.nf_pair is None:     # 一時停止中は同じ 2 枚の画像から求める
+        if st.nf_prev is None or st.nf_prev.shape != nxt.shape:
+            st.nf_prev = nxt
+        st.nf_pair = (st.nf_prev, nxt)
+        st.nf_prev = nxt
+    win = param(st, "normalflow")
+    prev, cur = (cv2.pyrDown(a) for a in st.nf_pair)
+    flow, kind, info = normal_flow(prev, cur, max(win // 2, 3) | 1)
+    H, W = img.shape[:2]
+    up = lambda a: cv2.resize(a, (W, H), interpolation=cv2.INTER_NEAREST)
+    flow, kind = up(flow) * 2, up(kind)
+    gray = cv2.cvtColor(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
+    view = st.nf_view
+    if view == "class":
+        tint = gray.copy()
+        tint[kind == 1] = (255, 80, 0)      # エッジ: 青
+        tint[kind == 2] = (0, 0, 255)       # コーナー: 赤
+        result = cv2.addWeighted(gray, 0.6, tint, 0.4, 0)
+    else:
+        l1, l2 = up(info["l1"]), up(info["l2"])
+        if view == "ratio":                 # λ2/λ1 = 1/条件数。0 ならエッジ（退化）、1 なら等方的
+            v = np.clip(l2 / np.maximum(l1, 1e-6) / NORMALFLOW_RATIO_MAX, 0, 1)
+        else:                               # λ2（小さい方の固有値。Shi-Tomasi のコーナーの強さ）
+            v = np.clip(np.log1p(l2) / np.log1p(NORMALFLOW_L2_MAX), 0, 1)
+        heat = cv2.applyColorMap((v * 255).astype(np.uint8), cv2.COLORMAP_JET)
+        heat[kind == 0] = gray[kind == 0] // 2          # 平坦なところは色を付けない
+        result = cv2.addWeighted(gray, 0.35, heat, 0.65, 0)
+    s = NORMALFLOW_STEP
+    for i in range(s // 2, H, s):
+        for j in range(s // 2, W, s):
+            k = kind[i, j]
+            fx, fy = flow[i, j]
+            if k == 0 or fx * fx + fy * fy < NORMALFLOW_MIN ** 2:
+                continue
+            col = (255, 255, 0) if k == 1 else (0, 200, 255)   # エッジ: 水色、コーナー: オレンジ
+            if view != "class":
+                col = (255, 255, 255) if k == 1 else (0, 0, 0)  # 色の表示と重ならないように白・黒
+            cv2.arrowedLine(result, (j, i), (int(j + fx * NORMALFLOW_GAIN), int(i + fy * NORMALFLOW_GAIN)),
+                            col, 1, cv2.LINE_AA, tipLength=0.3)
+    guide = [("l1>=l2", "eigenvalues of the structure tensor J in each window")]
+    if view == "class":
+        guide += [("color", "classification by l1, l2:  none = flat (l1 small)"),
+                  ("", "blue = edge (l2/l1 small): only normal flow (cyan arrows)"),
+                  ("", "red = corner (l2/l1 large): full motion (orange arrows)")]
+    elif view == "ratio":
+        guide += [("color", "eigenvalue ratio l2/l1 (= 1 / condition number)"),
+                  ("", "blue: edge-like (aperture problem)  red: corner-like"),
+                  ("arrow", "white: normal flow (edge)  black: full motion (corner)")]
+    else:
+        guide += [("color", "smaller eigenvalue l2 (corner strength, as in Shi-Tomasi)"),
+                  ("arrow", "white: normal flow (edge)  black: full motion (corner)")]
+    guide += [("<->", "window size (box at top right)"),
+              ("J", "color: classification / l2/l1 / l2"),
+              ("drag", "show gradients in the window (right click: off)")]
+    draw_key_guide(result, guide, int(W * 0.6), top=True, size=0.7)
+    # 右上に、窓（Lucas-Kanade の窓）の実際の大きさの四角を描く
+    scale = max(H / 900.0, 0.35)
+    label = "window %d px" % win
+    (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, scale, 1)
+    x1, y0 = W - 12, int(H * 0.11)
+    x0 = x1 - win
+    cv2.rectangle(result, (x0 - 1, y0 - 1), (x1 + 1, y0 + win + 1), (0, 0, 0), 3)
+    cv2.rectangle(result, (x0, y0), (x1, y0 + win), (255, 255, 255), 1)
+    put_outlined(result, label, (x1 - tw, y0 + win + th + 8), scale, (255, 255, 255))
+    # 色の目盛り（判定のしきい値の位置に印）
+    if view != "class":
+        bw, bh, by = int(W * 0.25), max(int(H * 0.02), 6), y0 + win + th * 3 + 20
+        if view == "ratio":
+            ticks = [(0, "0"), (NORMALFLOW_CORNER / NORMALFLOW_RATIO_MAX, "%.2f" % NORMALFLOW_CORNER),
+                     (1, "%.1f+" % NORMALFLOW_RATIO_MAX)]
+            normalflow_colorbar(result, x1 - bw, by, bw, bh, cv2.COLORMAP_JET, ticks,
+                                "l2/l1  (corner >= %.2f)" % NORMALFLOW_CORNER, scale)
+        else:
+            ticks = [(0, "0"), (np.log1p(10) / np.log1p(NORMALFLOW_L2_MAX), "10"), (np.log1p(100) / np.log1p(NORMALFLOW_L2_MAX), "100")]
+            normalflow_colorbar(result, x1 - bw, by, bw, bh, cv2.COLORMAP_JET, ticks,
+                                "l2  (log scale, max %d)" % NORMALFLOW_L2_MAX, scale)
+    if st.nf_probe is not None:
+        normalflow_probe(result, info, kind, flow, st.nf_probe, win, scale)
+    return result
+
+
 def proc_labeling(img, st):
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     _, binimg = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
@@ -682,6 +903,7 @@ PARAMS = {
                               2400, 3200, 4800, 6400, 9600, 12800, 19200], 100),
     "pedestrian":  ("SVM threshold", [-0.5, 0.0, 0.25, 0.5, 0.75, 1.0, 1.5], 0.0),
     "denseflow":   ("view", ["overlay", "arrows"], "overlay"),
+    "normalflow":  ("window", [7, 15, 31, 61], 15),
 }
 
 
@@ -840,12 +1062,12 @@ HOUGH_KEYS = [("<- ->", "vote threshold"),
               ("?", "all keys")]
 
 
-def draw_key_guide(img, items, max_w, top=False):
+def draw_key_guide(img, items, max_w, top=False, size=1.0):
     """画像の左下（top=True なら左上）に、この処理で使えるキーの一覧を半透明の黒い枠の中に描く（常に表示）。
-    items: [(キー, 説明), ...]、max_w: 枠の幅の上限（右下のヒートマップに重ならないように）"""
+    items: [(キー, 説明), ...]、max_w: 枠の幅の上限（右下のヒートマップに重ならないように）、size: 文字の大きさの倍率"""
     H = img.shape[0]
     font = cv2.FONT_HERSHEY_SIMPLEX
-    scale = max(H / 900.0, 0.35)
+    scale = max(H / 900.0, 0.35) * size
     width = lambda t, sc: cv2.getTextSize(t, font, sc, 1)[0][0]
     key_w = max(width(k, scale) for k, _ in items)
     total = key_w + 12 + max(width(d, scale) for _, d in items) + 16
@@ -1274,6 +1496,7 @@ PROCS = {
     'l': ("labeling",      proc_labeling,      "ラベリング"),
     ';': ("labeling2",     proc_labeling2,     "ラベリング＋面積・重心・主軸"),
     't': ("lktracking",    proc_lktracking,    "特徴点追跡（Lucas-Kanade）"),
+    'N': ("normalflow",    proc_normalflow,    "窓問題と normal flow"),
     'F': ("facedetect",    proc_facedetect,    "顔検出（Haar-like 特徴）"),
     'Y': ("yunet",         proc_yunet,         "顔検出（YuNet・CNN）"),
     'K': ("pose",          proc_pose,          "人体の骨格推定（MediaPipe Pose）"),
@@ -1291,7 +1514,7 @@ PROC_GROUPS = [
     ("ヒストグラム・領域", "Histogram & regions", "beEl;"),
     ("特徴・フィルタ", "Features & filters", "xysad:HO"),
     ("検出", "Detection", "FYUPK"),
-    ("動き", "Motion", "ft"),
+    ("動き", "Motion", "ftN"),
     ("自作", "Your own", "u"),
 ]
 assert sorted("".join(g for _, _, g in PROC_GROUPS)) == sorted(PROCS), "PROC_GROUPS と PROCS が合っていない"
@@ -1324,6 +1547,7 @@ def record_catalog():
     items += ["set:pedestrian/hog=on", "set:pedestrian/hog=off",
               "set:facedetect/profile=on", "set:facedetect/profile=off",
               "set:pose/smoothing=on", "set:pose/smoothing=off"]
+    items += ["set:normalflow/view=" + v for v in NORMALFLOW_VIEWS]
     items += ["blur:" + name for name, _ in BLURS.values()]
     return items
 
@@ -1346,6 +1570,8 @@ def record_items(st):
         items.append("set:facedetect/profile=" + ("on" if st.profile_face else "off"))
     if proc == "pose" and st.pose:
         items.append("set:pose/smoothing=" + ("on" if st.pose.smoothing else "off"))
+    if proc == "normalflow":
+        items.append("set:normalflow/view=" + st.nf_view)
     strength = {"gaussian": st.gaussian_scale, "median": st.median_scale, "bilateral": st.bilateral_scale}
     if strength.get(st.blur_proc, 1) > 1:                # ぼかしが実際にかかっているとき
         items.append("blur:" + st.blur_proc)
@@ -1367,13 +1593,15 @@ def print_help():
         print("  %s : %s" % (k, desc))
     print("  ↑ / + : ぼかしを強く        ↓ / - : ぼかしを弱く")
     print("【その他】")
-    print("  ← / , → / . : 今の処理のパラメータを変える（v Q Z ; H O P f）")
+    print("  ← / , → / . : 今の処理のパラメータを変える（v Q Z ; H O P f N）")
     print("                b ではしきい値を下げる・上げる（押すと手動になり値が固定される）")
     print("  ESC   : ぼかしと今の処理のパラメータを元に戻す（b はしきい値を自動（大津）に）")
     print("  i     : ヒストグラム表示の ON/OFF（g b e E）")
     print("  w     : Hough 変換の投票の広がりを切り替え（H O。1 セル → σ=1 → 2 → 4 セルのぼかし投票）")
     print("  p     : 顔検出中に横顔検出の ON/OFF")
     print("  k     : 骨格推定中に平滑化の ON/OFF")
+    print("  J     : 窓問題の表示中に色の表示を切り替え（判定 → 固有値の比 λ2/λ1 → 小さい方の固有値 λ2）")
+    print("          クリック・ドラッグでその場所の窓の勾配と構造テンソルの楕円を表示（右クリックで消す）")
     print("  SPACE : 一時停止。止めている間は SPACE で 1 コマ進む（Enter で再開。止めている間も表示は切り替えられる）")
     print("  n     : NDI 送信の ON/OFF（ndi-python が必要・任意）")
     print("  R     : 演習記録をすぐ保存（自動でも保存）")
@@ -1401,6 +1629,7 @@ HELP_EN = {   # OpenCV 4 用の英語の説明（ない処理は処理名をそ�
     "denseflow": "Dense optical flow (Farneback)", "labeling": "Labeling",
     "labeling2": "Labeling + area, centroid, principal axis",
     "lktracking": "Feature tracking (Lucas-Kanade)",
+    "normalflow": "Aperture problem & normal flow",
     "facedetect": "Face detection (Haar-like)",
     "yunet": "Face detection (YuNet, CNN)", "bodydetect": "Upper body detection (Haar-like, distant people)",
     "pose": "Human pose estimation (MediaPipe Pose)",
@@ -1539,6 +1768,7 @@ def help_columns(st, ja):
                  ("o", "HOG 特徴の表示 %s（P の実行中）" % hogv, COLOR_ITEM),
                  ("p", "横顔検出 %s（F の実行中）" % profile, COLOR_ITEM),
                  ("k", "骨格の平滑化 %s（K の実行中）" % smooth, COLOR_ITEM),
+                 ("J", "色の表示 %s（N の実行中）" % {"class": "判定", "ratio": "固有値の比", "min_eig": "小さい固有値"}[st.nf_view], COLOR_ITEM),
                  ("n", "NDI 送信 ON/OFF（任意機能）", COLOR_ITEM),
                  ("R", "演習記録をすぐ保存（自動でも保存）", COLOR_ITEM),
                  ("?", "このヘルプを閉じる / 開く", COLOR_ITEM),
@@ -1557,6 +1787,7 @@ def help_columns(st, ja):
                  ("o", "HOG view %s (during P)" % hogv, COLOR_ITEM),
                  ("p", "profile face %s (during F)" % profile, COLOR_ITEM),
                  ("k", "pose smoothing %s (during K)" % smooth, COLOR_ITEM),
+                 ("J", "color view %s (during N)" % st.nf_view, COLOR_ITEM),
                  ("n", "NDI output ON/OFF (optional)", COLOR_ITEM),
                  ("R", "save the practice record now", COLOR_ITEM),
                  ("?", "close / open this help", COLOR_ITEM),
@@ -1629,7 +1860,7 @@ def draw_help(img, st, drawer, cache):
     size = (W, H)
     key = (st.proc, st.blur_proc, st.gaussian_scale, st.median_scale,
            st.bilateral_scale, st.profile_face, bool(st.pose and st.pose.smoothing), st.show_hist,
-           st.hough_sigma, st.hog_view, len(st.tried) if st.tried is not None else -1, sum(a for a, _ in st.progress.values()))
+           st.hough_sigma, st.hog_view, st.nf_view, len(st.tried) if st.tried is not None else -1, sum(a for a, _ in st.progress.values()))
     stable = cache.get("prev_size") == size        # 大きさが変わっていない＝リサイズが止まった
     if cache.get("key") != key or (stable and cache.get("size") != size):
         cache.update(key=key, layer=render_help_layer(W, H, st, drawer), size=size, shown=size)
@@ -1784,6 +2015,15 @@ def window_size():
     return w, h
 
 
+def window_to_image(pt, img_shape, size):
+    """ウィンドウ上の点 pt（fit_to_window で作った表示画像の座標）を、元の画像 img_shape の座標に直す"""
+    ww, wh = size
+    h, w = img_shape[:2]
+    scale = min(ww / w, wh / h)
+    nw, nh = max(int(round(w * scale)), 1), max(int(round(h * scale)), 1)
+    return ((pt[0] - (ww - nw) // 2) / scale, (pt[1] - (wh - nh) // 2) / scale)
+
+
 def fit_to_window(img, size, interp):
     """img を size に収まる大きさへ拡大／縮小し、余ったところを黒で埋めた画像を返す
 
@@ -1905,6 +2145,18 @@ def main():
     st = State((proc_size[1], proc_size[0]))
 
     create_window(width, height)      # サイズを変えられるウィンドウを用意する
+    mouse = {"click": None, "clear": False}   # マウスのクリック（窓問題の表示で、その場所の窓の勾配を出す）
+
+    def on_mouse(event, x, y, flags, param):
+        if event == cv2.EVENT_LBUTTONDOWN or (event == cv2.EVENT_MOUSEMOVE and flags & cv2.EVENT_FLAG_LBUTTON):
+            mouse["click"] = (x, y)           # クリック、またはボタンを押したまま動かした（ドラッグ）
+        elif event == cv2.EVENT_RBUTTONDOWN:
+            mouse["clear"] = True
+    try:
+        cv2.setMouseCallback(WINDOW_NAME, on_mouse)
+    except cv2.error:
+        pass
+    view_shape = None                 # 直前に表示した処理画像の大きさ（クリックの位置を直すのに使う）
     win_size = (width, height)        # 画像を表示する大きさ（リサイズに合わせて更新する）
 
     ndi_send, ndi_frame = None, None
@@ -2014,6 +2266,9 @@ def main():
         elif key == 'o' and st.proc == "pedestrian":
             st.hog_view = not st.hog_view
             print("HOG view:", "ON" if st.hog_view else "OFF")
+        elif key == 'J' and st.proc == "normalflow":
+            st.nf_view = NORMALFLOW_VIEWS[(NORMALFLOW_VIEWS.index(st.nf_view) + 1) % len(NORMALFLOW_VIEWS)]
+            print("normal flow view:", st.nf_view)
         elif key == 'p' and st.proc == "facedetect":
             st.profile_face = not st.profile_face
             print("profile face mode" if st.profile_face else "frontal face mode")
@@ -2041,6 +2296,12 @@ def main():
         raw = img
         img = blur(img, st)
         st.found = None
+        if mouse["clear"]:
+            mouse["clear"], mouse["click"], st.nf_probe = False, None, None
+        if mouse["click"] is not None and view_shape is not None:
+            if st.proc == "normalflow":
+                st.nf_probe = window_to_image(mouse["click"], view_shape, win_size)
+            mouse["click"] = None
         result = PROC_FUNCS[st.proc](img, st)
         if recorder is not None:
             recorder.record(st.proc, raw, st, param(st, st.proc) if st.proc in PARAMS else None,
@@ -2058,6 +2319,7 @@ def main():
         if win is not None:            # 取れないときは直前の大きさのまま
             win_size = win
         view = fit_to_window(result, win_size, interp)
+        view_shape = result.shape
         if show_help:
             view = draw_help(view, st, drawer, help_cache)
         px = status_px(view.shape[0])
